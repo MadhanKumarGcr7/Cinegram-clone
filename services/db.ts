@@ -1,9 +1,16 @@
 import { Redis } from '@upstash/redis';
 
-const kv = new Redis({
-  url: process.env.KV_REST_API_URL!,
-  token: process.env.KV_REST_API_TOKEN!,
-});
+// Lazy singleton — Redis is created on first use (runtime), NOT at build time.
+let _kv: Redis | null = null;
+function getKV(): Redis {
+  if (!_kv) {
+    _kv = new Redis({
+      url: process.env.KV_REST_API_URL!,
+      token: process.env.KV_REST_API_TOKEN!,
+    });
+  }
+  return _kv;
+}
 
 
 export interface User {
@@ -17,18 +24,18 @@ export interface User {
 // ─── User helpers ────────────────────────────────────────────────────────────
 
 export async function getUserByEmail(email: string): Promise<User | undefined> {
-  const user = await kv.get<User>(`user:email:${email.toLowerCase()}`);
+  const user = await getKV().get<User>(`user:email:${email.toLowerCase()}`);
   return user ?? undefined;
 }
 
 export async function getUserByUsername(username: string): Promise<User | undefined> {
-  const user = await kv.get<User>(`user:name:${username.toLowerCase()}`);
+  const user = await getKV().get<User>(`user:name:${username.toLowerCase()}`);
   return user ?? undefined;
 }
 
 export async function createUser(user: User): Promise<void> {
-  await kv.set(`user:email:${user.email.toLowerCase()}`, user);
-  await kv.set(`user:name:${user.username.toLowerCase()}`, user);
+  await getKV().set(`user:email:${user.email.toLowerCase()}`, user);
+  await getKV().set(`user:name:${user.username.toLowerCase()}`, user);
 }
 
 // ─── Likes helpers ───────────────────────────────────────────────────────────
@@ -37,29 +44,29 @@ export async function getLikes(
   movieId: string,
   username?: string
 ): Promise<{ count: number; userLiked: boolean }> {
-  const count = await kv.scard(`likes:${movieId}`);
+  const count = await getKV().scard(`likes:${movieId}`);
   let userLiked = false;
   if (username) {
-    userLiked = (await kv.sismember(`likes:${movieId}`, username)) === 1;
+    userLiked = (await getKV().sismember(`likes:${movieId}`, username)) === 1;
   }
   return { count: count ?? 0, userLiked };
 }
 
 export async function toggleLike(movieId: string, username: string): Promise<boolean> {
-  const isMember = (await kv.sismember(`likes:${movieId}`, username)) === 1;
+  const isMember = (await getKV().sismember(`likes:${movieId}`, username)) === 1;
   if (isMember) {
-    await kv.srem(`likes:${movieId}`, username);
-    await kv.srem(`user_likes:${username}`, movieId);
+    await getKV().srem(`likes:${movieId}`, username);
+    await getKV().srem(`user_likes:${username}`, movieId);
     return false;
   } else {
-    await kv.sadd(`likes:${movieId}`, username);
-    await kv.sadd(`user_likes:${username}`, movieId);
+    await getKV().sadd(`likes:${movieId}`, username);
+    await getKV().sadd(`user_likes:${username}`, movieId);
     return true;
   }
 }
 
 export async function getUserLikedIds(username: string): Promise<string[]> {
-  const members = await kv.smembers(`user_likes:${username}`);
+  const members = await getKV().smembers(`user_likes:${username}`);
   return members as string[];
 }
 
