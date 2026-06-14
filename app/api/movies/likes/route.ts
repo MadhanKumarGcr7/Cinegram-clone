@@ -1,5 +1,5 @@
 import { NextResponse } from 'next/server';
-import { getDB } from '@/services/db';
+import { getUserLikedIds } from '@/services/db';
 import { cookies } from 'next/headers';
 
 export async function GET() {
@@ -11,13 +11,7 @@ export async function GET() {
       return NextResponse.json({ error: 'Unauthorized' }, { status: 401 });
     }
 
-    const db = await getDB();
-    const likedRows = await db.all<{ movie_id: string }[]>(
-      'SELECT movie_id FROM movie_likes WHERE username = ?',
-      session
-    );
-    
-    const likedIds = likedRows.map(row => row.movie_id);
+    const likedIds = await getUserLikedIds(session);
     return NextResponse.json({ likedIds });
   } catch (error: any) {
     return NextResponse.json({ error: error.message }, { status: 500 });

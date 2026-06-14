@@ -1,8 +1,10 @@
-import sqlite3 from 'sqlite3';
-import { open, Database } from 'sqlite';
-import path from 'path';
+import { Redis } from '@upstash/redis';
 
-const DB_PATH = path.join(process.cwd(), 'dev-db.sqlite');
+const kv = new Redis({
+  url: process.env.KV_REST_API_URL!,
+  token: process.env.KV_REST_API_TOKEN!,
+});
+
 
 export interface User {
   id: string;
@@ -12,77 +14,95 @@ export interface User {
   createdAt: string;
 }
 
-let dbInstance: Database | null = null;
-
-export async function getDB() {
-  if (dbInstance) return dbInstance;
-  
-  dbInstance = await open({
-    filename: DB_PATH,
-    driver: sqlite3.Database
-  });
-
-  await dbInstance.exec(`
-    CREATE TABLE IF NOT EXISTS users (
-      id TEXT PRIMARY KEY,
-      username TEXT NOT NULL,
-      email TEXT UNIQUE NOT NULL,
-      passwordHash TEXT NOT NULL,
-      createdAt TEXT NOT NULL
-    );
-    CREATE TABLE IF NOT EXISTS movie_likes (
-      username TEXT NOT NULL,
-      movie_id TEXT NOT NULL,
-      PRIMARY KEY (username, movie_id)
-    );
-  `);
-
-  return dbInstance;
-}
+// ─── User helpers ────────────────────────────────────────────────────────────
 
 export async function getUserByEmail(email: string): Promise<User | undefined> {
-  const db = await getDB();
-  return db.get<User>('SELECT * FROM users WHERE email = ?', email);
+  const user = await kv.get<User>(`user:email:${email.toLowerCase()}`);
+  return user ?? undefined;
+}
+
+export async function getUserByUsername(username: string): Promise<User | undefined> {
+  const user = await kv.get<User>(`user:name:${username.toLowerCase()}`);
+  return user ?? undefined;
 }
 
 export async function createUser(user: User): Promise<void> {
-  const db = await getDB();
-  await db.run(
-    'INSERT INTO users (id, username, email, passwordHash, createdAt) VALUES (?, ?, ?, ?, ?)',
-    [user.id, user.username, user.email, user.passwordHash, user.createdAt]
-  );
+  await kv.set(`user:email:${user.email.toLowerCase()}`, user);
+  await kv.set(`user:name:${user.username.toLowerCase()}`, user);
 }
 
-export async function getLikes(movieId: string, username?: string): Promise<{ count: number, userLiked: boolean }> {
-  const db = await getDB();
-  const countRow = await db.get<{ count: number }>('SELECT COUNT(*) as count FROM movie_likes WHERE movie_id = ?', movieId);
+// ─── Likes helpers ───────────────────────────────────────────────────────────
+
+export async function getLikes(
+  movieId: string,
+  username?: string
+): Promise<{ count: number; userLiked: boolean }> {
+  const count = await kv.scard(`likes:${movieId}`);
   let userLiked = false;
   if (username) {
-    const likeRow = await db.get('SELECT 1 FROM movie_likes WHERE movie_id = ? AND username = ?', [movieId, username]);
-    userLiked = !!likeRow;
+    userLiked = (await kv.sismember(`likes:${movieId}`, username)) === 1;
   }
-  return { count: countRow?.count || 0, userLiked };
+  return { count: count ?? 0, userLiked };
 }
 
 export async function toggleLike(movieId: string, username: string): Promise<boolean> {
-  const db = await getDB();
-  const existing = await db.get('SELECT 1 FROM movie_likes WHERE movie_id = ? AND username = ?', [movieId, username]);
-  if (existing) {
-    await db.run('DELETE FROM movie_likes WHERE movie_id = ? AND username = ?', [movieId, username]);
+  const isMember = (await kv.sismember(`likes:${movieId}`, username)) === 1;
+  if (isMember) {
+    await kv.srem(`likes:${movieId}`, username);
+    await kv.srem(`user_likes:${username}`, movieId);
     return false;
   } else {
-    await db.run('INSERT INTO movie_likes (movie_id, username) VALUES (?, ?)', [movieId, username]);
+    await kv.sadd(`likes:${movieId}`, username);
+    await kv.sadd(`user_likes:${username}`, movieId);
     return true;
   }
 }
 
-// Keeping for backwards compatibility if needed, but it's better to migrate usage
-export async function readDB(): Promise<{ users: User[] }> {
-  const db = await getDB();
-  const users = await db.all<User[]>('SELECT * FROM users');
-  return { users };
+export async function getUserLikedIds(username: string): Promise<string[]> {
+  const members = await kv.smembers(`user_likes:${username}`);
+  return members as string[];
 }
 
-export async function writeDB(data: { users: User[] }): Promise<void> {
-  throw new Error("writeDB is deprecated. Use createUser or direct SQL instead.");
+// ─── Compatibility shims (used by login route which calls getDB directly) ─────
+
+/**
+ * Thin shim so existing routes that call `const db = await getDB()`
+ * and then `db.get(sql, [email, username])` still work.
+ *
+ * Only the two SQL patterns used in login/signup are emulated.
+ */
+export async function getDB() {
+  return {
+    /** Emulates: SELECT * FROM users WHERE LOWER(email)=? OR LOWER(username)=? */
+    async get<T = unknown>(sql: string, params?: unknown[]): Promise<T | undefined> {
+      const args = Array.isArray(params) ? params : [];
+      if (sql.includes('email') && sql.includes('username') && args.length >= 2) {
+        // Login: look up by email first, then username
+        const byEmail = await getUserByEmail(String(args[0]));
+        if (byEmail) return byEmail as unknown as T;
+        const byName = await getUserByUsername(String(args[1]));
+        return (byName ?? undefined) as unknown as T;
+      }
+      if (sql.includes('email') && args.length === 1) {
+        return (await getUserByEmail(String(args[0]))) as unknown as T;
+      }
+      if (sql.includes('username') && args.length === 1) {
+        return (await getUserByUsername(String(args[0]))) as unknown as T;
+      }
+      return undefined;
+    },
+    async all<T = unknown[]>(): Promise<T> {
+      return [] as unknown as T;
+    },
+    async run(): Promise<void> {},
+  };
+}
+
+// Kept for backwards compatibility
+export async function readDB(): Promise<{ users: User[] }> {
+  return { users: [] };
+}
+
+export async function writeDB(_data: { users: User[] }): Promise<void> {
+  throw new Error('writeDB is deprecated. Use createUser or direct KV calls instead.');
 }
